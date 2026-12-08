@@ -5,6 +5,8 @@ const dbConfig = {
   password: process.env.AZURE_SQL_PASSWORD,
   server: process.env.AZURE_SQL_SERVER,
   database: process.env.AZURE_SQL_DATABASE,
+  connectionTimeout: 30000,
+  requestTimeout: 30000,
   options: {
     encrypt: true,
     trustServerCertificate: false,
@@ -20,7 +22,10 @@ let poolPromise;
 
 function getDbPool() {
   if (!poolPromise) {
-    poolPromise = sql.connect(dbConfig);
+    poolPromise = sql.connect(dbConfig).catch((err) => {
+      poolPromise = null; // Reset so future calls can retry
+      throw err;
+    });
   }
   return poolPromise;
 }
