@@ -65,6 +65,7 @@ router.get("/latest", async (req, res, next) => {
   }
 });
 
+// Recent raw telemetry rows
 router.get("/recent", async (req, res, next) => {
   try {
     const pool = await getDbPool();
@@ -82,6 +83,51 @@ router.get("/recent", async (req, res, next) => {
     `);
 
     res.json(result.recordset);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Today's timeline + multi-day daily rollup (last 14 days)
+router.get("/history", async (req, res, next) => {
+  try {
+    const pool = await getDbPool();
+
+    const todayResult = await pool.request().query(`
+      SELECT * FROM (
+        SELECT TOP 200
+          id,
+          unit_code,
+          voltage,
+          current_amps,
+          power_watts,
+          recorded_at
+        FROM dbo.telemetry
+        WHERE CAST(recorded_at AS DATE) = CAST(SYSUTCDATETIME() AS DATE)
+        ORDER BY id DESC
+      ) recent_today
+      ORDER BY id ASC;
+    `);
+
+    const dailyResult = await pool.request().query(`
+      SELECT
+        CONVERT(VARCHAR(10), CAST(recorded_at AS DATE), 23) AS day,
+        ROUND(AVG(voltage), 2) AS avg_voltage,
+        ROUND(MAX(current_amps), 3) AS max_current,
+        ROUND(AVG(power_watts), 2) AS avg_power,
+        ROUND(MAX(power_watts), 2) AS peak_power,
+        ROUND((AVG(COALESCE(power_watts, 0)) * 24.0) / 1000.0, 4) AS est_kwh,
+        COUNT(*) AS reading_count
+      FROM dbo.telemetry
+      WHERE recorded_at >= DATEADD(DAY, -14, SYSUTCDATETIME())
+      GROUP BY CAST(recorded_at AS DATE)
+      ORDER BY CAST(recorded_at AS DATE) ASC;
+    `);
+
+    res.json({
+      today: todayResult.recordset,
+      daily: dailyResult.recordset,
+    });
   } catch (err) {
     next(err);
   }
