@@ -11,7 +11,8 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "mqtt": "^5.10.1",
-    "mssql": "^11.0.1"
+    "mssql": "^11.0.1",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "nodemon": "^3.1.0"
