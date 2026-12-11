@@ -6,6 +6,7 @@ const telemetryRouter = require("./src/routes/telemetry");
 const { startMqttIngest } = require("./src/services/mqttIngest");
 const { startCctvMonitor } = require("./src/services/cctvRecorder");
 const alertRecipientsRouter = require("./src/routes/alertRecipients");
+const alertsRouter = require("./src/routes/alerts");
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -22,6 +23,7 @@ app.get("/", (req, res) => {
 });
 
 app.use("/api/units", unitsRouter);
+app.use("/api/alerts", alertsRouter);
 app.use("/api/telemetry", telemetryRouter);
 app.use("/api/alert-recipients", alertRecipientsRouter);
 
