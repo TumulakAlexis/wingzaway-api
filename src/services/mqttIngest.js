@@ -2,11 +2,60 @@ const mqtt = require("mqtt");
 const { getDbPool, sql } = require("../config/db");
 const { sendAlertEmail } = require("./alertMailer");
 
-const lastStatusByUnit = new Map();
+const STALE_THRESHOLD_MS = 60 * 1000; // 1 minute
+
+// Per-unit state for power transitions and 1-minute stagnation tracking
+const unitStateMap = new Map();
 
 function parseNumber(val) {
   const match = String(val).match(/-?\d+(\.\d+)?/);
   return match ? Number(match[0]) : null;
+}
+
+function getOrCreateState(unitCode) {
+  const key = String(unitCode).trim().toLowerCase();
+  if (!unitStateMap.has(key)) {
+    unitStateMap.set(key, {
+      unitCode: String(unitCode).trim(),
+      status: null, // "online" | "offline"
+      voltage: null,
+      currentAmps: null,
+      signature: null,
+      unchangedSince: Date.now(),
+      suspiciousAlerted: false,
+    });
+  }
+  return unitStateMap.get(key);
+}
+
+function startStagnationWatchdog() {
+  return setInterval(async () => {
+    const now = Date.now();
+
+    for (const state of unitStateMap.values()) {
+      // Only flag suspicious stagnation while the unit is online
+      if (state.status !== "online") continue;
+      if (!state.signature) continue;
+
+      const elapsed = now - state.unchangedSince;
+      if (elapsed >= STALE_THRESHOLD_MS && !state.suspiciousAlerted) {
+        state.suspiciousAlerted = true;
+        try {
+          await sendAlertEmail({
+            type: "suspicious",
+            unitCode: state.unitCode,
+            timestamp: new Date().toISOString(),
+            message: `SUSPICIOUS: Telemetry values on ${state.unitCode} have remained unchanged for 1 minute while online.`,
+          });
+        } catch (err) {
+          console.error(
+            "Failed to send SUSPICIOUS alert email:",
+            err.message
+          );
+        }
+      }
+    }
+  }, 5000);
 }
 
 function startMqttIngest() {
@@ -18,6 +67,8 @@ function startMqttIngest() {
     console.warn("MQTT ingest skipped: missing HIVEMQ_* env variables");
     return null;
   }
+
+  startStagnationWatchdog();
 
   const protocol = port === 8883 ? "mqtts" : "mqtt";
   const client = mqtt.connect(`${protocol}://${host}:${port}`, {
@@ -45,19 +96,38 @@ function startMqttIngest() {
     // Expected pattern: wingzaway/{deviceId}/{metric}
     const unitCode = parts[1] || "device001";
     const metric = parts[2] || "";
+    const state = getOrCreateState(unitCode);
 
     try {
       const pool = await getDbPool();
 
       if (metric === "ac_status") {
+        const normalizedPayload = rawText.toUpperCase();
         let nextStatus = null;
-        if (rawText === "AC_PRESENT") nextStatus = "online";
-        if (rawText === "AC_NOT_PRESENT" || rawText === "AC_OFF") {
+
+        if (
+          normalizedPayload === "AC_IS_PRESENT" ||
+          normalizedPayload === "AC_PRESENT"
+        ) {
+          nextStatus = "online";
+        } else if (
+          normalizedPayload === "AC_IS_NOT_PRESENT" ||
+          normalizedPayload === "AC_NOT_PRESENT" ||
+          normalizedPayload === "AC_OFF"
+        ) {
           nextStatus = "offline";
         }
 
         if (nextStatus) {
-          const prevStatus = lastStatusByUnit.get(unitCode);
+          const prevStatus = state.status;
+          state.status = nextStatus;
+
+          if (nextStatus === "offline") {
+            state.suspiciousAlerted = false;
+          } else if (prevStatus !== "online") {
+            state.unchangedSince = Date.now();
+            state.suspiciousAlerted = false;
+          }
 
           await pool
             .request()
@@ -69,16 +139,20 @@ function startMqttIngest() {
               WHERE unit_code = @unit_code
             `);
 
-          lastStatusByUnit.set(unitCode, nextStatus);
-
-          if (prevStatus && prevStatus !== nextStatus && nextStatus === "offline") {
+          if (prevStatus !== null && prevStatus !== nextStatus) {
+            const isConnected = nextStatus === "online";
             sendAlertEmail({
-              type: "turned_off",
+              type: isConnected ? "turned_on" : "turned_off",
               unitCode,
               timestamp: new Date().toISOString(),
-              message: `AC power lost (${rawText}) on ${unitCode}.`,
+              message: isConnected
+                ? `CONNECTED: ${rawText} detected on ${unitCode}.`
+                : `DISCONNECTED: ${rawText} detected on ${unitCode}.`,
             }).catch((err) => {
-              console.error("Failed to send turn-off email:", err.message);
+              console.error(
+                `Failed to send ${isConnected ? "CONNECTED" : "DISCONNECTED"} email:`,
+                err.message
+              );
             });
           }
         }
@@ -89,6 +163,16 @@ function startMqttIngest() {
         if (numericVal !== null && Number.isFinite(numericVal)) {
           const voltage = metric === "voltage" ? numericVal : null;
           const currentAmps = metric === "current" ? numericVal : null;
+
+          if (voltage !== null) state.voltage = voltage;
+          if (currentAmps !== null) state.currentAmps = currentAmps;
+
+          const nextSig = `${state.voltage ?? "null"}|${state.currentAmps ?? "null"}`;
+          if (state.signature !== nextSig) {
+            state.signature = nextSig;
+            state.unchangedSince = Date.now();
+            state.suspiciousAlerted = false;
+          }
 
           await pool
             .request()
